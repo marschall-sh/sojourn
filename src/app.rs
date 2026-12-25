@@ -7,10 +7,12 @@ use crossterm::{
 use ratatui::{backend::Backend, Terminal};
 use std::collections::HashSet;
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
+use crate::activity::{Activity, Target};
 use crate::config::{Config, HostOverride, InventoryConfig};
 use crate::theme::Theme;
-use dirs;
 use crate::inventory::{
     ansible::AnsibleInventory,
     shell_alias::ShellAliasInventory,
@@ -21,6 +23,9 @@ use crate::inventory::{
 };
 use crate::search::SearchEngine;
 use crate::ui;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditField {
@@ -63,6 +68,7 @@ pub struct EditState {
 pub enum Mode {
     Search,
     Navigate,
+    Details,
     Help,
     EditHost,
     EditTeleportUser,
@@ -74,6 +80,8 @@ pub struct EditTeleportUserState {
 }
 
 pub struct LoginPickState {
+    pub copy_only: bool,
+    pub return_mode: Mode,
     pub logins: Vec<String>,
     pub cursor: usize,
     pub host: Host,
@@ -94,13 +102,16 @@ impl SourceFilter {
             SourceFilter::TeleportOnly  => SourceFilter::All,
         }
     }
-    pub fn label(&self) -> &'static str {
-        match self {
-            SourceFilter::All          => "all",
-            SourceFilter::SshOnly      => "ssh",
-            SourceFilter::TeleportOnly => "teleport",
-        }
-    }
+}
+
+#[derive(Default)]
+struct Batch {
+    activity: Option<Activity>,
+    hosts: Vec<Host>,
+    logins: Vec<String>,
+    status: Option<String>,
+    remote_only: bool,
+    finished: bool,
 }
 
 pub struct App {
@@ -122,6 +133,9 @@ pub struct App {
     pub status: Option<String>,
     pub should_quit: bool,
     search_engine: SearchEngine,
+    pending: Option<Receiver<Batch>>,
+    focus_changed: bool,
+    activity: Activity,
 }
 
 impl App {
@@ -146,18 +160,119 @@ impl App {
             status: None,
             should_quit: false,
             search_engine: SearchEngine::new(),
+            pending: None,
+            focus_changed: false,
+            activity: Activity::default(),
         };
-
-        app.load_inventory()?;
-        app.update_filter();
-
+        if !app.config.inventory.is_empty() || app.teleport_enabled() {
+            app.refresh()?;
+        }
         Ok(app)
     }
 
-    fn load_inventory(&mut self) -> Result<()> {
-        let inventory_configs = self.config.inventory.clone();
+    pub fn loading(&self) -> bool {
+        self.pending.is_some()
+    }
 
-        for inv_config in &inventory_configs {
+    fn refresh(&mut self) -> Result<()> {
+        if self.loading() { return Ok(()); }
+        let (tx, rx) = mpsc::channel();
+        let config = self.config.clone();
+        // Refresh existing rows atomically. Only initial load publishes local rows early.
+        let initial = self.hosts.is_empty();
+        let staged = initial && self.teleport_enabled();
+        std::thread::Builder::new().name("inventory".into()).spawn(move || {
+            let mut batch = Batch::default();
+            batch.load_local(&config);
+            if initial {
+                if let Some(home) = dirs::home_dir() {
+                    match Activity::load(home.join(".config/sojourn"), config.settings.history) {
+                        Ok(activity) => batch.activity = Some(activity),
+                        Err(e) => batch.status = Some(format!("Local activity unavailable: {e}")),
+                    }
+                }
+            }
+            if staged {
+                let status = batch.status.clone();
+                if tx.send(batch).is_err() { return; }
+                batch = Batch { remote_only: true, status, ..Batch::default() };
+            }
+            batch.load_teleport(&config);
+            batch.finished = true;
+            let _ = tx.send(batch);
+        })?;
+        self.pending = Some(rx);
+        self.status = Some("Loading inventory…".into());
+        Ok(())
+    }
+
+    fn apply_batch(&mut self, batch: Batch) {
+        let focus = self.selected_host().map(|h| Target::new(h, &self.config));
+        if let Some(activity) = batch.activity { self.activity = activity; }
+        if !batch.remote_only {
+            self.hosts.clear();
+            self.multi_selected.clear();
+        }
+        self.hosts.extend(batch.hosts);
+        self.teleport_logins = batch.logins;
+        if batch.finished { self.pending = None; }
+        self.status = batch.status.or_else(|| self.loading().then(|| "Loading Teleport…".into()));
+        self.refilter_focused(focus);
+    }
+
+    fn refilter_focused(&mut self, focus: Option<Target>) {
+        self.update_filter();
+        if let Some(old) = focus {
+            if let Some(pos) = self.filtered.iter().position(|&(idx, _)| {
+                Target::new(&self.hosts[idx], &self.config) == old
+            }) {
+                self.list_cursor = pos;
+            } else if !self.filtered.is_empty() {
+                self.focus_changed = true;
+                self.status = Some("Focused host disappeared during refresh".into());
+            }
+        }
+    }
+
+    pub fn is_favorite(&self, host: &Host) -> bool {
+        !self.activity.is_empty() && self.activity.favorite(&Target::new(host, &self.config))
+    }
+
+    fn toggle_favorite(&mut self) {
+        let Some(host) = self.selected_host() else { return; };
+        let key = Target::new(host, &self.config);
+        if let Err(e) = self.activity.toggle(key.clone()) {
+            self.status = Some(format!("Favorite not saved: {e}"));
+        }
+        self.refilter_focused(Some(key));
+    }
+
+    fn record_success(&mut self, host: &Host) {
+        if !self.config.settings.history { return; }
+        let key = Target::new(host, &self.config);
+        if let Err(e) = self.activity.record(key.clone()) {
+            self.status = Some(format!("History not saved: {e}"));
+        }
+        self.refilter_focused(Some(key));
+    }
+
+    pub(crate) fn poll_inventory(&mut self) -> bool {
+        let Some(rx) = &self.pending else { return false; };
+        match rx.try_recv() {
+            Ok(batch) => self.apply_batch(batch),
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.pending = None;
+                self.status = Some("Inventory worker stopped. Ctrl+R to retry.".into());
+            }
+        }
+        true
+    }
+}
+
+impl Batch {
+    fn load_local(&mut self, config: &Config) {
+        for inv_config in &config.inventory {
             match inv_config {
                 InventoryConfig::Ansible { path } => {
                     let inv = AnsibleInventory {
@@ -202,36 +317,18 @@ impl App {
             }
         }
 
-        // Load Teleport hosts if enabled
-        if let Some(tp) = &self.config.teleport.clone() {
-            if tp.enabled {
-                let binary = tp.tsh_binary.clone()
-                    .or_else(find_tsh_binary)
-                    .unwrap_or_else(|| "tsh".to_string());
-                let inv = TeleportInventory {
-                    tsh_binary: binary,
-                    proxy: tp.proxy.clone(),
-                };
-                if !inv.is_logged_in() {
-                    self.status = Some("Teleport session expired — press L to log in".into());
-                } else {
-                    self.teleport_logins = inv.get_logins();
-                    match inv.load() {
-                        Ok(hosts) => self.hosts.extend(hosts),
-                        Err(e) => self.status = Some(format!("Teleport: {}", e)),
-                    }
-                }
-            }
-        }
-
-        // Apply jump host rules and default user from global config
-        let rules = self.config.jump_hosts.clone();
-        let default_user = self.config.settings.default_user.clone();
+        // Compile each glob once per load, not once per host.
+        let rules: Vec<_> = config.jump_hosts.iter().filter_map(|rule| {
+            let pattern = regex::escape(&rule.host_pattern).replace(r"\*", ".*").replace(r"\?", ".");
+            regex::Regex::new(&format!("^{pattern}$")).ok().map(|re| (re, rule))
+        }).collect();
+        let default_user = &config.settings.default_user;
 
         for host in &mut self.hosts {
+            if host.source == "teleport" { continue; }
             if host.jump_host.is_none() {
-                for rule in &rules {
-                    if glob_match(&rule.host_pattern, &host.hostname) {
+                for (pattern, rule) in &rules {
+                    if pattern.is_match(&host.hostname) {
                         host.jump_host = Some(rule.jump_host.clone());
                         if host.user.is_none() {
                             host.user = rule.user.clone();
@@ -247,8 +344,9 @@ impl App {
         }
 
         // Apply per-host overrides saved via the TUI editor
-        let overrides = self.config.host_overrides.clone();
+        let overrides = &config.host_overrides;
         for host in &mut self.hosts {
+            if host.source == "teleport" { continue; }
             if let Some(ov) = overrides.iter().find(|o| o.hostname == host.hostname) {
                 if let Some(u) = &ov.user      { host.user      = Some(u.clone()); }
                 if let Some(a) = &ov.alias     { host.alias     = Some(a.clone()); }
@@ -259,15 +357,40 @@ impl App {
 
         // Remove noise and duplicates
         self.hosts = clean_hosts(std::mem::take(&mut self.hosts));
-
-        Ok(())
     }
 
+    fn load_teleport(&mut self, config: &Config) {
+        let Some(tp) = config.teleport.as_ref().filter(|tp| tp.enabled) else { return; };
+        let inv = TeleportInventory {
+            tsh_binary: tp.tsh_binary.clone().or_else(find_tsh_binary).unwrap_or_else(|| "tsh".into()),
+            proxy: tp.proxy.clone(),
+        };
+        match inv.session_logins() {
+            Err(_) => self.status = Some("Teleport: tsh unavailable. Check tsh_binary in setup.".into()),
+            Ok(None) => self.status = Some("Teleport: sign in with l in list mode".into()),
+            Ok(Some(logins)) => {
+                self.logins = logins;
+                match inv.load() {
+                    Ok(hosts) => self.hosts.extend(clean_hosts(hosts)),
+                    Err(e) => self.status = Some(format!("Teleport: {e}")),
+                }
+            }
+        }
+    }
+}
+
+impl App {
     pub fn update_filter(&mut self) {
         if self.query.trim().is_empty() {
             self.filtered = (0..self.hosts.len()).map(|i| (i, 0i64)).collect();
             self.filtered
                 .sort_by(|a, b| self.hosts[a.0].hostname.cmp(&self.hosts[b.0].hostname));
+            // Stable: ties remain alphabetical, and fuzzy searches keep their match scores.
+            if !self.activity.is_empty() {
+                self.filtered.sort_by_cached_key(|&(idx, _)| {
+                    self.activity.rank(&Target::new(&self.hosts[idx], &self.config))
+                });
+            }
         } else {
             self.filtered = self.search_engine.search(&self.query, &self.hosts);
         }
@@ -285,7 +408,12 @@ impl App {
         self.list_scroll = 0;
     }
 
+    pub fn teleport_enabled(&self) -> bool {
+        self.config.teleport.as_ref().is_some_and(|tp| tp.enabled)
+    }
+
     pub fn cycle_source_filter(&mut self) {
+        if !self.teleport_enabled() { return; }
         self.source_filter = self.source_filter.cycle();
         self.update_filter();
     }
@@ -336,24 +464,30 @@ impl App {
         self.search_engine.highlight_indices(text, &self.query)
     }
 
-    pub fn run<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
-        loop {
-            terminal.draw(|f| ui::render(f, self))?;
-
-            if self.should_quit {
-                break;
+    pub fn run<B: Backend<Error: Send + Sync + 'static>>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+        let mut dirty = true;
+        while !self.should_quit {
+            if matches!(self.mode, Mode::Search | Mode::Navigate) {
+                dirty |= self.poll_inventory();
             }
-
-            if event::poll(std::time::Duration::from_millis(16))? {
-                if let Event::Key(key) = event::read()? {
+            if dirty {
+                terminal.draw(|f| ui::render(f, self))?;
+                dirty = false;
+            }
+            if self.loading() && !event::poll(Duration::from_millis(25))? { continue; }
+            match event::read()? {
+                Event::Key(key) if key.kind != event::KeyEventKind::Release => {
                     self.handle_key(key, terminal)?;
+                    dirty = true;
                 }
+                Event::Resize(..) => dirty = true,
+                _ => {}
             }
         }
         Ok(())
     }
 
-    fn handle_key<B: Backend>(
+    fn handle_key<B: Backend<Error: Send + Sync + 'static>>(
         &mut self,
         key: crossterm::event::KeyEvent,
         terminal: &mut Terminal<B>,
@@ -361,7 +495,25 @@ impl App {
         use KeyCode::*;
         use KeyModifiers as KM;
 
+        if matches!(self.mode, Mode::Search | Mode::Navigate) && key.modifiers == KM::CONTROL {
+            match key.code {
+                Char('f') => {
+                    self.toggle_favorite();
+                    return Ok(());
+                }
+                Char('r') => return self.refresh(),
+                Char('y') => return self.host_action(terminal, true),
+                _ => {}
+            }
+        }
+        if key.code != Enter && matches!(self.mode, Mode::Search | Mode::Navigate) {
+            self.focus_changed = false;
+        }
         match self.mode {
+            Mode::Details => match key.code {
+                Esc | Char('d') | Char('q') => self.mode = Mode::Navigate,
+                _ => {}
+            },
             Mode::Help => match key.code {
                 Esc | Char('q') | Char('?') | F(1) => self.mode = Mode::Navigate,
                 _ => {}
@@ -387,28 +539,13 @@ impl App {
                 (KM::CONTROL, Char('c')) | (KM::CONTROL, Char('d')) => {
                     self.should_quit = true;
                 }
-                (_, Down) | (KM::CONTROL, Char('n')) | (_, Tab) => {
-                    self.mode = Mode::Navigate;
-                    self.move_down();
-                }
-                (_, Up) | (KM::CONTROL, Char('p')) => {
-                    self.mode = Mode::Navigate;
-                    self.move_up();
-                }
-                (_, PageDown) => {
-                    self.mode = Mode::Navigate;
-                    self.move_page_down();
-                }
-                (_, PageUp) => {
-                    self.mode = Mode::Navigate;
-                    self.move_page_up();
-                }
-                (_, Enter) => {
-                    if !self.filtered.is_empty() {
-                        self.try_connect_or_pick_login(terminal)?;
-                    }
-                }
-                (_, Char(c)) => {
+                (_, Tab) => self.mode = Mode::Navigate,
+                (_, Down) | (KM::CONTROL, Char('n')) => self.move_down(),
+                (_, Up) | (KM::CONTROL, Char('p')) => self.move_up(),
+                (_, PageDown) => self.move_page_down(),
+                (_, PageUp) => self.move_page_up(),
+                (_, Enter) => self.host_action(terminal, false)?,
+                (mods, Char(c)) if !mods.contains(KM::CONTROL) => {
                     self.query.push(c);
                     self.update_filter();
                 }
@@ -416,13 +553,17 @@ impl App {
             },
 
             Mode::Navigate => match (key.modifiers, key.code) {
+                (_, Esc) if !self.query.is_empty() => {
+                    self.query.clear();
+                    self.update_filter();
+                }
                 (_, Char('q')) | (KM::CONTROL, Char('c')) => {
                     self.should_quit = true;
                 }
                 (_, Char('?')) | (_, F(1)) => {
                     self.mode = Mode::Help;
                 }
-                (_, Char('/')) | (_, Char('i')) | (_, Char('s')) => {
+                (_, Tab | Char('/') | Char('i') | Char('s')) => {
                     self.mode = Mode::Search;
                 }
                 (_, Down) | (_, Char('j')) => {
@@ -437,9 +578,7 @@ impl App {
                 (_, PageUp) => {
                     self.move_page_up();
                 }
-                (_, Enter) => {
-                    self.try_connect_or_pick_login(terminal)?;
-                }
+                (_, Enter) => self.host_action(terminal, false)?,
                 (_, Char(' ')) => {
                     self.toggle_multi_select();
                 }
@@ -451,8 +590,12 @@ impl App {
                 (KM::CONTROL, Char('d')) => {
                     self.multi_selected.clear();
                 }
+                (KM::NONE, Char('d')) if self.selected_host().is_some() => self.mode = Mode::Details,
                 (_, Char('f')) => {
                     self.cycle_source_filter();
+                }
+                (_, Char('c' | 'e' | 'l')) if self.loading() => {
+                    self.status = Some("Wait for inventory refresh to finish".into());
                 }
                 (_, Char('c')) => {
                     self.open_config_in_editor(terminal)?;
@@ -542,8 +685,7 @@ impl App {
             Mode::TeleportLoginPick => {
                 match key.code {
                     Esc => {
-                        self.login_pick = None;
-                        self.mode = Mode::Navigate;
+                        self.mode = self.login_pick.take().map_or(Mode::Navigate, |p| p.return_mode);
                     }
                     Up | Char('k') => {
                         if let Some(p) = &mut self.login_pick {
@@ -558,8 +700,12 @@ impl App {
                     Enter => {
                         if let Some(p) = self.login_pick.take() {
                             let login = p.logins[p.cursor].clone();
-                            self.mode = Mode::Navigate;
-                            self.execute_tsh_with_login(terminal, p.host, login)?;
+                            self.mode = p.return_mode;
+                            if p.copy_only {
+                                self.copy_connection(&p.host, &login);
+                            } else {
+                                self.execute_tsh_with_login(terminal, p.host, login)?;
+                            }
                         }
                     }
                     _ => {}
@@ -610,19 +756,41 @@ impl App {
         Ok(())
     }
 
-    fn try_connect_or_pick_login<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+    fn copy_connection(&mut self, host: &Host, login: &str) {
+        let command = if host.source == "teleport" {
+            let binary = self.config.teleport.as_ref().and_then(|tp| tp.tsh_binary.as_deref()).unwrap_or("tsh");
+            crate::clipboard::command(binary, &self.tsh_args(host, login))
+        } else {
+            crate::clipboard::command("ssh", &self.ssh_args(host))
+        };
+        self.status = Some(match crate::clipboard::copy(&command) {
+            Ok(()) => format!("Copied command for {}", host.hostname),
+            Err(msg) => msg.into(),
+        });
+    }
+
+    fn host_action<B: Backend<Error: Send + Sync + 'static>>(&mut self, terminal: &mut Terminal<B>, copy_only: bool) -> Result<()> {
         if let Some(host) = self.selected_host().cloned() {
+            if !copy_only && std::mem::take(&mut self.focus_changed) {
+                self.status = Some(format!("Target changed to {}. Enter again to connect.", host.hostname));
+                return Ok(());
+            }
             // teleport.username is for `tsh login` auth only — never used for SSH login selection
             let needs_picker = host.source == "teleport"
                 && self.teleport_logins.len() > 1;
 
             if needs_picker {
                 self.login_pick = Some(LoginPickState {
+                    return_mode: self.mode.clone(),
+                    copy_only,
                     logins: self.teleport_logins.clone(),
                     cursor: 0,
                     host,
                 });
                 self.mode = Mode::TeleportLoginPick;
+            } else if copy_only {
+                let login = self.teleport_logins.first().or(host.user.as_ref()).cloned().unwrap_or_default();
+                self.copy_connection(&host, &login);
             } else {
                 self.execute_ssh_and_return(terminal)?;
             }
@@ -630,7 +798,7 @@ impl App {
         Ok(())
     }
 
-    fn execute_tsh_with_login<B: Backend>(
+    fn execute_tsh_with_login<B: Backend<Error: Send + Sync + 'static>>(
         &mut self,
         terminal: &mut Terminal<B>,
         host: Host,
@@ -666,6 +834,7 @@ impl App {
         }
 
         let exit_status = self.tsh_connect_as(&host, &login);
+        if exit_status.as_ref().is_ok_and(|s| s.success()) { self.record_success(&host); }
 
         let quick_exit = exit_status.as_ref().map(|s| !s.success()).unwrap_or(true);
 
@@ -725,7 +894,7 @@ impl App {
         Ok(())
     }
 
-    fn execute_ssh_and_return<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+    fn execute_ssh_and_return<B: Backend<Error: Send + Sync + 'static>>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
         if let Some(host) = self.selected_host().cloned() {
             // Leave alternate screen for SSH
             disable_raw_mode()?;
@@ -764,6 +933,7 @@ impl App {
             }
 
             let exit_status = self.ssh_connect(&host);
+            if exit_status.as_ref().is_ok_and(|s| s.success()) { self.record_success(&host); }
 
             // If SSH exited immediately (e.g. host key check failed / changed),
             // pause so the user can read the error before the TUI redraws over it.
@@ -815,8 +985,12 @@ impl App {
             return self.tsh_connect(host);
         }
 
-        let mut args: Vec<String> = Vec::new();
+        let status = Command::new("ssh").args(self.ssh_args(host)).status()?;
+        Ok(status)
+    }
 
+    pub fn ssh_args(&self, host: &Host) -> Vec<String> {
+        let mut args = Vec::new();
         if let Some(jump) = &host.jump_host {
             args.push("-J".to_string());
             args.push(jump.clone());
@@ -840,8 +1014,7 @@ impl App {
 
         args.push(host.connect_target());
 
-        let status = Command::new("ssh").args(&args).status()?;
-        Ok(status)
+        args
     }
 
     fn tsh_connect(&self, host: &Host) -> Result<std::process::ExitStatus> {
@@ -864,19 +1037,25 @@ impl App {
             .or_else(find_tsh_binary)
             .unwrap_or_else(|| "tsh".to_string());
 
+        Ok(Command::new(binary).args(self.tsh_args(host, login)).status()?)
+    }
+
+    pub fn tsh_args(&self, host: &Host, login: &str) -> Vec<String> {
+        let mut args = vec!["ssh".to_owned()];
+        if let Some(proxy) = self.config.teleport.as_ref().and_then(|tp| tp.proxy.as_ref()) {
+            args.push(format!("--proxy={proxy}"));
+        }
         let target = if login.is_empty() {
             host.hostname.clone()
         } else {
             format!("{}@{}", login, host.hostname)
         };
 
-        let status = Command::new(&binary)
-            .args(["ssh", &target])
-            .status()?;
-        Ok(status)
+        args.push(target);
+        args
     }
 
-    fn teleport_relogin<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+    fn teleport_relogin<B: Backend<Error: Send + Sync + 'static>>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
         let tp = match self.config.teleport.clone() {
             Some(t) if t.enabled => t,
             _ => return Ok(()),
@@ -901,6 +1080,7 @@ impl App {
         }
         let status = Command::new(&binary).args(&login_args).status();
 
+        let authenticated = status.as_ref().is_ok_and(|s| s.success());
         match status {
             Ok(s) if s.success() => {
                 println!("\r\n\x1b[32m✓ Logged in — reloading Teleport hosts...\x1b[0m\r\n");
@@ -918,8 +1098,10 @@ impl App {
 
         // Reload Teleport inventory
         let inv = TeleportInventory { tsh_binary: binary, proxy: tp.proxy.clone() };
-        if inv.is_logged_in() {
-            self.teleport_logins = inv.get_logins();
+        if let Some(logins) = authenticated.then(|| inv.session_logins().ok().flatten()).flatten() {
+            // Selection keys are inventory indices, invalid after replacing hosts.
+            self.multi_selected.clear();
+            self.teleport_logins = logins;
             self.hosts.retain(|h| h.source != "teleport");
             match inv.load() {
                 Ok(hosts) => {
@@ -932,12 +1114,14 @@ impl App {
                 Err(e) => self.status = Some(format!("Teleport: {}", e)),
             }
             self.update_filter();
+        } else {
+            self.status = Some("Teleport: login failed or cancelled".into());
         }
 
         Ok(())
     }
 
-    fn open_config_in_editor<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
+    fn open_config_in_editor<B: Backend<Error: Send + Sync + 'static>>(&mut self, terminal: &mut Terminal<B>) -> Result<()> {
         let home = dirs::home_dir().unwrap_or_default();
         let config_path = home.join(".config/sojourn/config.toml");
 
@@ -959,10 +1143,7 @@ impl App {
             .status()
             .ok();
 
-        self.hosts.clear();
-        self.load_inventory().ok();
-        self.update_filter();
-        self.status = Some("Config reloaded.".into());
+        self.refresh()?;
 
         enable_raw_mode()?;
         execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
@@ -1025,13 +1206,4 @@ fn clean_hosts(hosts: Vec<crate::inventory::Host>) -> Vec<crate::inventory::Host
     }
 
     out
-}
-
-fn glob_match(pattern: &str, s: &str) -> bool {
-    let regex_str = regex::escape(pattern)
-        .replace(r"\*", ".*")
-        .replace(r"\?", ".");
-    regex::Regex::new(&format!("^{}$", regex_str))
-        .map(|r| r.is_match(s))
-        .unwrap_or(false)
 }

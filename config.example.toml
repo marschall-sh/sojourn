@@ -5,6 +5,8 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 [settings]
+# Rank the last 50 successful connections. Set false to disable reading and recording history.
+history = true
 # SSH user applied to any host that doesn't specify one
 default_user = "alice"
 

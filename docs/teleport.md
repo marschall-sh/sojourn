@@ -36,7 +36,7 @@ proxy   = "teleport.example.com:443"
 
 ## How it works
 
-**Inventory** — On startup sojourn runs `tsh ls --format=json` and adds the results to your host list. Teleport hosts show **Teleport** in the Location column and detail pane.
+**Inventory** — On startup sojourn runs `tsh ls --format=json` and adds the results to your host list. When enabled, the **Source / Location** column distinguishes SSH and Teleport even for identical hostnames. With Teleport disabled or unconfigured, the browser keeps the original **Location** column, hides the source filter and Teleport shortcuts, and does not invoke `tsh`.
 
 **Session check** — Before connecting, sojourn checks `tsh status`. If your session has expired it prints a prompt and runs `tsh login` so you can re-authenticate before the connection continues.
 
@@ -54,7 +54,7 @@ Press `f` in the main list to cycle through:
 - **SSH** — SSH hosts only
 - **Teleport** — Teleport hosts only
 
-The active filter is shown in the status bar as `[ssh]` or `[teleport]`.
+The status bar shows the active source filter. From search, press `Tab` to enter list mode without moving the cursor. Press `d` to inspect connection details, including the proxy, login identity and available SSH logins. Press `e` on a Teleport host to change identity and sign in again, or `l` to sign in from the list. The configured proxy is also passed to `tsh ssh`.
 
 ---
 

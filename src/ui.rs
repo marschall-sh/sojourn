@@ -9,9 +9,16 @@ use ratatui::{
 use crate::app::{App, EditField, Mode, LoginPickState, EditTeleportUserState};
 use crate::theme::Theme;
 
+#[cfg(test)]
+mod tests;
+
 // ─────────────────────────────────────────────────────────────────────────────
 pub fn render(f: &mut Frame, app: &mut App) {
     let size = f.area();
+    if size.width < 32 || size.height < 6 {
+        f.render_widget(Paragraph::new("Resize to at least 32 x 6"), size);
+        return;
+    }
 
     // Outer layout: search bar | main | status bar
     let outer = Layout::default()
@@ -31,12 +38,18 @@ pub fn render(f: &mut Frame, app: &mut App) {
         .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
         .split(outer[1]);
 
-    render_host_list(f, app, main[0]);
-    render_host_details(f, app, main[1]);
+    if app.mode == Mode::Details {
+        render_host_details(f, app, outer[1]);
+    } else if size.width < 90 {
+        render_host_list(f, app, outer[1]);
+    } else {
+        render_host_list(f, app, main[0]);
+        render_host_details(f, app, main[1]);
+    }
     render_status_bar(f, app, outer[2]);
 
     if app.mode == Mode::Help {
-        render_help_overlay(f, size, app.theme);
+        render_help_overlay(f, size, app.theme, app.teleport_enabled());
     }
     if app.mode == Mode::EditHost {
         render_edit_overlay(f, size, app);
@@ -117,7 +130,7 @@ fn render_host_list(f: &mut Frame, app: &mut App, area: Rect) {
     let w            = area.width as usize;
     let marker_w     = 2usize;                          // "▎ " or "  "
     let name_field_w = ((w * 44) / 100).max(8);         // hostname column
-    let addr_field_w = ((w * 22) / 100).max(8);         // address column
+    let addr_field_w = ((w * 22) / 100).max(16);         // address column
     // location column gets the remainder
 
     // ── Header band ──────────────────────────────────────────────────────────
@@ -132,7 +145,7 @@ fn render_host_list(f: &mut Frame, app: &mut App, area: Rect) {
             Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "LOCATION",
+            if app.teleport_enabled() { "SOURCE / LOCATION" } else { "LOCATION" },
             Style::default().fg(t.fg_dim).add_modifier(Modifier::BOLD),
         ),
     ]);
@@ -143,7 +156,9 @@ fn render_host_list(f: &mut Frame, app: &mut App, area: Rect) {
 
     // ── Empty state ───────────────────────────────────────────────────────────
     if app.filtered.is_empty() {
-        let msg = if app.hosts.is_empty() {
+        let msg = if app.loading() {
+            "Loading inventory…"
+        } else if app.hosts.is_empty() {
             "No hosts loaded.\nEdit ~/.config/sojourn/config.toml\nto add inventory sources."
         } else {
             "No matches found.\nTry a different search query."
@@ -190,7 +205,9 @@ fn render_host_list(f: &mut Frame, app: &mut App, area: Rect) {
         let row_rect = Rect::new(list_area.x, row_y, list_area.width, 1);
 
         // Left accent: ▎ on cursor, ● on multi-selected, spaces otherwise
-        let marker = if is_cursor {
+        let marker = if is_cursor && is_multi {
+            Span::styled("▎●", Style::default().fg(t.multi_marker))
+        } else if is_cursor {
             Span::styled("▎ ", Style::default().fg(t.cursor_marker))
         } else if is_multi {
             Span::styled("● ", Style::default().fg(t.multi_marker))
@@ -200,8 +217,10 @@ fn render_host_list(f: &mut Frame, app: &mut App, area: Rect) {
 
         // NAME column — alias takes priority, then hostname (which may itself be an IP)
         let name_str     = host.alias.as_deref().unwrap_or(&host.hostname);
-        let display_name = truncate_str(name_str, name_field_w.saturating_sub(1));
-        let name_chars   = display_name.chars().count();
+        let favorite = app.is_favorite(host);
+        let star_width = if favorite { 2 } else { 0 };
+        let display_name = truncate_str(name_str, name_field_w.saturating_sub(1 + star_width));
+        let name_chars = Span::raw(&display_name).width() + star_width;
         let name_pad     = name_field_w.saturating_sub(name_chars);
         let name_spans   = highlight_text(&display_name, &app.query, app, t.fg, t.match_char);
 
@@ -225,6 +244,9 @@ fn render_host_list(f: &mut Frame, app: &mut App, area: Rect) {
 
         // Assemble spans
         let mut spans: Vec<Span> = vec![marker];
+        if favorite {
+            spans.push(Span::styled("★ ", Style::default().fg(t.key_hint)));
+        }
         spans.extend(name_spans);
         if name_pad > 0 {
             spans.push(Span::raw(" ".repeat(name_pad)));
@@ -234,7 +256,11 @@ fn render_host_list(f: &mut Frame, app: &mut App, area: Rect) {
             Style::default().fg(t.ip),
         ));
         spans.push(Span::styled(
-            location.to_string(),
+            if app.teleport_enabled() && host.source != "teleport" {
+                format!("SSH  {location}")
+            } else {
+                location.to_string()
+            },
             Style::default().fg(t.location),
         ));
 
@@ -350,6 +376,21 @@ fn render_host_details(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!("    {}", identity), Style::default().fg(t.accent)),
             Span::styled("  e to change", Style::default().fg(t.fg_dim)),
         ]));
+        if let Some(proxy) = app.config.teleport.as_ref().and_then(|tp| tp.proxy.as_deref()) {
+            lines.push(label_line("Proxy", t));
+            lines.push(value_line(proxy, t.fg, false));
+        }
+        if !app.teleport_logins.is_empty() {
+            lines.push(label_line("SSH logins", t));
+            lines.push(value_line(&app.teleport_logins.join(", "), t.fg, false));
+        }
+        let login = match app.teleport_logins.as_slice() {
+            [] => host.user.as_deref().unwrap_or(""),
+            [only] => only.as_str(),
+            _ => "<login>",
+        };
+        lines.push(label_line("Connect", t));
+        lines.push(value_line(&format!("tsh {}", app.tsh_args(host, login).join(" ")), t.accent, false));
     } else if let Some(ip) = &host.ip {
         if let Some(label) = app.config.label_for_ip(ip) {
             lines.push(Line::from(vec![
@@ -437,25 +478,12 @@ fn render_host_details(f: &mut Frame, app: &App, area: Rect) {
     lines.push(value_line(&source_short, t.source_path, false));
     lines.push(Line::raw(""));
 
-    // Connect command
-    lines.push(label_line("Connect", t));
-    let cmd = if host.source == "teleport" {
-        // teleport.username is for `tsh login` auth only — SSH login comes from tsh status Logins
-        let target = if app.teleport_logins.len() > 1 {
-            format!("<login>@{}", host.hostname)
-        } else if let Some(u) = app.teleport_logins.first() {
-            format!("{}@{}", u, host.hostname)
-        } else if let Some(u) = host.user.as_deref() {
-            format!("{}@{}", u, host.hostname)
-        } else {
-            host.hostname.clone()
-        };
-        format!("tsh ssh {}", target)
-    } else {
-        format!("ssh {}", host.connect_target())
-    };
-    lines.push(value_line(&cmd, t.accent, false));
-    lines.push(Line::raw(""));
+    if host.source != "teleport" {
+        lines.push(label_line("Connect", t));
+        let cmd = format!("ssh {}", app.ssh_args(host).join(" "));
+        lines.push(value_line(&cmd, t.accent, false));
+        lines.push(Line::raw(""));
+    }
 
     // Action hints at bottom
     lines.push(Line::from(Span::styled(
@@ -509,7 +537,8 @@ fn shorten_path(path: &str, max_len: usize) -> String {
     if shortened.len() <= max_len {
         return shortened;
     }
-    let start = shortened.len().saturating_sub(max_len - 3);
+    let mut start = shortened.len().saturating_sub(max_len.saturating_sub(3));
+    while !shortened.is_char_boundary(start) { start += 1; }
     format!("...{}", &shortened[start..])
 }
 
@@ -589,7 +618,8 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
 
     let filter_label: String = match app.source_filter {
         crate::app::SourceFilter::All => String::new(),
-        ref f => format!("  [{}] ", f.label()),
+        crate::app::SourceFilter::SshOnly => "  [ssh] ".into(),
+        crate::app::SourceFilter::TeleportOnly => "  [teleport] ".into(),
     };
 
     let (left_text, left_style): (String, Style) = if let Some(status) = &app.status {
@@ -609,36 +639,33 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
     };
 
     let hints = match app.mode {
-        Mode::Search             => " ↑↓ move  ·  Enter connect  ·  Esc clear  ·  Tab list  ·  f filter ",
-        Mode::Navigate           => " ↑↓/jk move  ·  Enter connect  ·  e edit  ·  f filter  ·  l tsh login  ·  / search  ·  ? help  ·  q quit ",
+        Mode::Search => " ↑↓ move  ·  Enter connect  ·  Esc clear  ·  Tab list  ·  Ctrl+F favorite  ·  Ctrl+Y copy  ·  Ctrl+R refresh ",
+        Mode::Details => " d / Esc back ",
+        Mode::Navigate if app.teleport_enabled() => " Enter connect  ·  e edit  ·  f filter  ·  l tsh login  ·  / search  ·  ? help  ·  q quit ",
+        Mode::Navigate => " ↑↓/jk move  ·  Enter connect  ·  e edit  ·  d details  ·  / search  ·  ? help  ·  q quit ",
         Mode::EditHost           => " Tab next  ·  Enter save  ·  Esc cancel ",
         Mode::Help               => " ? / Esc  close ",
         Mode::EditTeleportUser   => " Enter save  ·  Ctrl+U clear  ·  Esc cancel ",
+        Mode::TeleportLoginPick if app.login_pick.as_ref().is_some_and(|p| p.copy_only) => " Enter copy  ·  Esc cancel ",
         Mode::TeleportLoginPick  => " ↑↓/jk move  ·  Enter connect  ·  Esc cancel ",
     };
 
-    // Right-align hints across the full status bar
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled(hints, Style::default().fg(t.fg_dim))))
-            .alignment(Alignment::Right),
-        area,
-    );
-
-    // Overlay left-aligned status on the left third (won't trample hints on wide terminals)
-    if !left_text.is_empty() {
-        let left_w   = (left_text.chars().count() as u16 + 1).min(area.width / 2);
-        let left_rect = Rect::new(area.x, area.y, left_w, area.height);
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(left_text, left_style))),
-            left_rect,
-        );
+    let left = Span::styled(left_text, left_style);
+    let mut right = String::new();
+    for hint in hints.trim().split("  ·  ") {
+        let next = if right.is_empty() { hint.to_owned() } else { format!("{right}  ·  {hint}") };
+        if left.width() + Span::raw(&next).width() + 2 > area.width as usize { break; }
+        right = next;
     }
+    f.render_widget(Paragraph::new(Span::styled(format!("{right} "), Style::default().fg(t.fg_dim)))
+        .alignment(Alignment::Right), area);
+    f.render_widget(Paragraph::new(left), area);
 }
 
 // ── Help overlay ──────────────────────────────────────────────────────────────
-fn render_help_overlay(f: &mut Frame, area: Rect, t: &Theme) {
+fn render_help_overlay(f: &mut Frame, area: Rect, t: &Theme, teleport: bool) {
     let popup_width  = 60u16.min(area.width.saturating_sub(4));
-    let popup_height = 24u16.min(area.height.saturating_sub(4));
+    let popup_height = 24u16.min(area.height);
     let popup_x      = (area.width.saturating_sub(popup_width)) / 2;
     let popup_y      = (area.height.saturating_sub(popup_height)) / 2;
     let popup_area   = Rect::new(popup_x, popup_y, popup_width, popup_height);
@@ -657,39 +684,37 @@ fn render_help_overlay(f: &mut Frame, area: Rect, t: &Theme) {
     let inner = block.inner(popup_area);
     f.render_widget(block, popup_area);
 
-    let lines = vec![
+    let mut lines = vec![
         help_section("SEARCH", t),
         help_row("/  or  i", "Focus the search box", t),
-        help_row("Type anything", "Filter hosts with fuzzy match", t),
-        help_row("Backspace", "Delete last character", t),
+        help_row("Ctrl+R", "Refresh inventory", t),
+        help_row("Ctrl+Y", "Copy focused connection command", t),
+        help_row("Ctrl+F", "Pin or unpin favorite", t),
         help_row("Ctrl+U", "Clear search query", t),
         help_row("Esc", "Clear search / back to list", t),
-        Line::raw(""),
         help_section("NAVIGATION", t),
-        help_row("↑ / k", "Move cursor up", t),
-        help_row("↓ / j", "Move cursor down", t),
+        help_row("↑↓ / jk", "Move up or down (jk in list mode)", t),
         help_row("PgUp / PgDn", "Jump one page up or down", t),
         help_row("Tab", "Switch focus search ↔ list", t),
-        Line::raw(""),
         help_section("CONNECTIONS", t),
         help_row("Enter", "SSH connect to selected host", t),
         help_row("e", "Edit host — set user, label, jump host", t),
-        help_row("f", "Cycle filter: all → ssh → teleport", t),
-        help_row("l", "Re-authenticate Teleport session (tsh login)", t),
+        help_row("d", "Show host details", t),
         help_row("Space", "Toggle multi-select on host", t),
-        help_row("Ctrl+A", "Select all visible hosts", t),
-        help_row("Ctrl+D", "Clear all selections", t),
-        Line::raw(""),
+        help_row("Ctrl+A/D", "Select visible / clear (list mode)", t),
+    ];
+
+    if teleport {
+        lines.extend([
+            help_row("f", "Cycle filter: all → ssh → teleport", t),
+            help_row("l", "Re-authenticate Teleport session (tsh login)", t),
+        ]);
+    }
+    lines.extend([
         help_section("GENERAL", t),
         help_row("?  or  F1", "Toggle this help screen", t),
         help_row("q  or  Ctrl+C", "Quit sojourn", t),
-        Line::raw(""),
-        Line::from(Span::styled(
-            "  Inventory sources: Ansible · SSH Config · YAML",
-            Style::default().fg(t.fg_dim).add_modifier(Modifier::ITALIC),
-        )),
-    ];
-
+    ]);
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
@@ -825,7 +850,7 @@ fn render_login_picker(f: &mut Frame, area: Rect, pick: &LoginPickState, t: &The
         .split(inner);
 
     f.render_widget(
-        Paragraph::new("Select Teleport login:")
+        Paragraph::new(if pick.copy_only { "Copy command for SSH login:" } else { "Select Teleport login:" })
             .style(Style::default().fg(t.fg_dim)),
         chunks[0],
     );
@@ -858,7 +883,7 @@ fn render_login_picker(f: &mut Frame, area: Rect, pick: &LoginPickState, t: &The
             Span::styled("↑↓", Style::default().fg(t.key_hint)),
             Span::raw(" move  "),
             Span::styled("Enter", Style::default().fg(t.key_hint)),
-            Span::raw(" connect  "),
+            Span::raw(if pick.copy_only { " copy  " } else { " connect  " }),
             Span::styled("Esc", Style::default().fg(t.key_hint)),
             Span::raw(" cancel"),
         ])).alignment(Alignment::Center),

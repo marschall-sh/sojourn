@@ -10,7 +10,7 @@ This document provides instructions for building sojourn from source.
 - ~500MB disk space for Rust toolchain and build artifacts
 
 ### Required Tools
-- **Rust 1.70 or later**: https://rustup.rs/
+- **Rust 1.88 or later**: https://rustup.rs/
 
 ## Installation
 
@@ -115,7 +115,7 @@ cargo clean
 ## Troubleshooting Build Issues
 
 ### "couldn't compile ratatui"
-- Ensure you have Rust 1.70+: `rustc --version`
+- Ensure you have Rust 1.88+: `rustc --version`
 - Try updating: `rustup update`
 - Clean and rebuild: `cargo clean && cargo build --release`
 
@@ -183,7 +183,7 @@ To speed up development builds:
 If you don't want to install Rust locally:
 
 ```dockerfile
-FROM rust:1.75
+FROM rust:1.88
 
 WORKDIR /app
 COPY . .

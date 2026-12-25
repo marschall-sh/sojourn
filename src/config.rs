@@ -65,6 +65,9 @@ pub struct HostOverride {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    /// Rank successful sessions locally; independent of explicit favorites.
+    #[serde(default = "default_true")]
+    pub history: bool,
     pub default_user: Option<String>,
     pub ssh_extra_args: Option<String>,
     #[serde(default = "default_true")]
@@ -92,6 +95,7 @@ fn default_theme() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            history: true,
             default_user: None,
             ssh_extra_args: None,
             connect_on_single_match: true,

@@ -8,7 +8,9 @@ use crossterm::{
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io;
 
+mod activity;
 mod app;
+mod clipboard;
 mod config;
 mod discovery;
 mod inventory;
@@ -136,13 +138,13 @@ fn run_main_tui(config_path: Option<&str>, initial_query: String, exit_after_con
         config.settings.exit_after_connect = true;
     }
 
+    let mut app = App::new(config, initial_query)?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new(config, initial_query)?;
     let result = app.run(&mut terminal);
 
     disable_raw_mode()?;

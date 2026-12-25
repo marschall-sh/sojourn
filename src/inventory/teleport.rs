@@ -48,28 +48,19 @@ impl TeleportInventory {
         args
     }
 
-    /// Check whether the current tsh session is valid.
-    pub fn is_logged_in(&self) -> bool {
-        let mut args = self.tsh_args("status");
-        args.push("--format=json".to_string());
-        Command::new(&self.tsh_binary)
-            .args(&args)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+    /// Distinguish an unavailable client from a logged-out session.
+    pub fn session_logins(&self) -> std::io::Result<Option<Vec<String>>> {
+        let output = Command::new(&self.tsh_binary)
+            .args(self.tsh_args("status"))
+            .arg("--format=json")
+            .output()?;
+        Ok(output.status.success().then(|| {
+            parse_tsh_logins(&String::from_utf8_lossy(&output.stdout))
+        }))
     }
 
-    /// Return the list of allowed logins from the active tsh session.
-    /// Empty if not logged in or unable to parse.
-    pub fn get_logins(&self) -> Vec<String> {
-        let mut args = self.tsh_args("status");
-        args.push("--format=json".to_string());
-        let output = match Command::new(&self.tsh_binary).args(&args).output() {
-            Ok(o) if o.status.success() => o,
-            _ => return Vec::new(),
-        };
-        let json = String::from_utf8_lossy(&output.stdout);
-        parse_tsh_logins(&json)
+    pub fn is_logged_in(&self) -> bool {
+        matches!(self.session_logins(), Ok(Some(_)))
     }
 }
 
