@@ -131,3 +131,54 @@ fn late_teleport_results_preserve_search_and_local_focus() {
     assert_eq!(a.selected_host().unwrap().hostname, "web-prod");
     assert!(a.multi_selected.contains(&0));
 }
+
+#[cfg(unix)]
+#[test]
+fn teleport_hosts_keep_default_user_and_overrides() {
+    use crate::config::{HostOverride, JumpHostRule, TeleportConfig};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("sojourn-tp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tsh = dir.join("tsh");
+    std::fs::write(
+        &tsh,
+        "#!/bin/sh\nif [ \"$1\" = status ]; then echo '{}'; else echo '[{\"spec\":{\"hostname\":\"db\"}},{\"spec\":{\"hostname\":\"web\"}},{\"spec\":{\"hostname\":\"prod-api\"}}]'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&tsh, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut config = Config {
+        inventory: vec![],
+        teleport: Some(TeleportConfig {
+            enabled: true,
+            tsh_binary: Some(tsh.display().to_string()),
+            ..Default::default()
+        }),
+        host_overrides: vec![HostOverride {
+            hostname: "db".into(),
+            user: Some("postgres".into()),
+            alias: Some("main-db".into()),
+            label: Some("primary".into()),
+            jump_host: None,
+        }],
+        jump_hosts: vec![JumpHostRule {
+            host_pattern: "prod-*".into(),
+            jump_host: "bastion".into(),
+            user: Some("ops".into()),
+        }],
+        ..Config::default()
+    };
+    config.settings.default_user = Some("deploy".into());
+    let mut batch = Batch::default();
+    batch.load_teleport(&config);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let get = |name: &str| batch.hosts.iter().find(|h| h.hostname == name).unwrap();
+    assert_eq!(get("db").user.as_deref(), Some("postgres"));
+    assert_eq!(get("db").alias.as_deref(), Some("main-db"));
+    assert_eq!(get("db").label.as_deref(), Some("primary"));
+    assert_eq!(get("web").user.as_deref(), Some("deploy"));
+    assert_eq!(get("prod-api").user.as_deref(), Some("ops"));
+    assert_eq!(get("prod-api").jump_host, None);
+}

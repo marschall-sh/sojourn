@@ -317,43 +317,7 @@ impl Batch {
             }
         }
 
-        // Compile each glob once per load, not once per host.
-        let rules: Vec<_> = config.jump_hosts.iter().filter_map(|rule| {
-            let pattern = regex::escape(&rule.host_pattern).replace(r"\*", ".*").replace(r"\?", ".");
-            regex::Regex::new(&format!("^{pattern}$")).ok().map(|re| (re, rule))
-        }).collect();
-        let default_user = &config.settings.default_user;
-
-        for host in &mut self.hosts {
-            if host.source == "teleport" { continue; }
-            if host.jump_host.is_none() {
-                for (pattern, rule) in &rules {
-                    if pattern.is_match(&host.hostname) {
-                        host.jump_host = Some(rule.jump_host.clone());
-                        if host.user.is_none() {
-                            host.user = rule.user.clone();
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if host.user.is_none() {
-                host.user = default_user.clone();
-            }
-        }
-
-        // Apply per-host overrides saved via the TUI editor
-        let overrides = &config.host_overrides;
-        for host in &mut self.hosts {
-            if host.source == "teleport" { continue; }
-            if let Some(ov) = overrides.iter().find(|o| o.hostname == host.hostname) {
-                if let Some(u) = &ov.user      { host.user      = Some(u.clone()); }
-                if let Some(a) = &ov.alias     { host.alias     = Some(a.clone()); }
-                if let Some(l) = &ov.label     { host.label     = Some(l.clone()); }
-                if let Some(j) = &ov.jump_host { host.jump_host = Some(j.clone()); }
-            }
-        }
+        apply_config(&mut self.hosts, config);
 
         // Remove noise and duplicates
         self.hosts = clean_hosts(std::mem::take(&mut self.hosts));
@@ -371,7 +335,10 @@ impl Batch {
             Ok(Some(logins)) => {
                 self.logins = logins;
                 match inv.load() {
-                    Ok(hosts) => self.hosts.extend(clean_hosts(hosts)),
+                    Ok(mut hosts) => {
+                        apply_config(&mut hosts, config);
+                        self.hosts.extend(clean_hosts(hosts));
+                    }
                     Err(e) => self.status = Some(format!("Teleport: {e}")),
                 }
             }
@@ -1154,6 +1121,40 @@ impl App {
 }
 
 /// Remove noise entries and deduplicate hosts after loading all inventories.
+// Apply jump host rules, the default user and saved overrides.
+fn apply_config(hosts: &mut [Host], config: &Config) {
+    // Compile each glob once per load, not once per host.
+    let rules: Vec<_> = config.jump_hosts.iter().filter_map(|rule| {
+        let pattern = regex::escape(&rule.host_pattern).replace(r"\*", ".*").replace(r"\?", ".");
+        regex::Regex::new(&format!("^{pattern}$")).ok().map(|re| (re, rule))
+    }).collect();
+
+    for host in hosts {
+        if host.jump_host.is_none() {
+            if let Some((_, rule)) = rules.iter().find(|(re, _)| re.is_match(&host.hostname)) {
+                // tsh routes Teleport hosts itself; only the rule's user applies to them.
+                if host.source != "teleport" {
+                    host.jump_host = Some(rule.jump_host.clone());
+                }
+                if host.user.is_none() {
+                    host.user = rule.user.clone();
+                }
+            }
+        }
+        if host.user.is_none() {
+            host.user = config.settings.default_user.clone();
+        }
+
+        // Per-host overrides saved via the TUI editor or written by hand.
+        if let Some(ov) = config.host_overrides.iter().find(|o| o.hostname == host.hostname) {
+            if let Some(u) = &ov.user      { host.user      = Some(u.clone()); }
+            if let Some(a) = &ov.alias     { host.alias     = Some(a.clone()); }
+            if let Some(l) = &ov.label     { host.label     = Some(l.clone()); }
+            if let Some(j) = &ov.jump_host { host.jump_host = Some(j.clone()); }
+        }
+    }
+}
+
 fn clean_hosts(hosts: Vec<crate::inventory::Host>) -> Vec<crate::inventory::Host> {
     use std::collections::HashSet;
 
