@@ -3,6 +3,52 @@ use anyhow::{bail, Result};
 use std::collections::HashMap;
 use std::process::Command;
 
+#[derive(Debug, Default, Clone)]
+pub struct Session {
+    pub logins: Vec<String>,
+    /// Certificate expiry as Unix seconds, when tsh reports it.
+    pub expires: Option<i64>,
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+pub fn remaining(expires: i64, now: i64) -> String {
+    let left = expires - now;
+    match (left / 3600, left % 3600 / 60) {
+        _ if left <= 0 => "expired".into(),
+        (0, m) => format!("expires in {m}m"),
+        (h, m) => format!("expires in {h}h {m}m"),
+    }
+}
+
+/// Just enough RFC 3339 for `tsh status`, to avoid a date library.
+fn parse_rfc3339(s: &str) -> Option<i64> {
+    let num = |range: std::ops::Range<usize>| s.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let time = num(11..13)? * 3600 + num(14..16)? * 60 + num(17..19)?;
+    let zone = s.get(19..)?.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = if zone == "Z" {
+        0
+    } else {
+        let sign = match zone.get(..1)? {
+            "+" => 1,
+            "-" => -1,
+            _ => return None,
+        };
+        sign * (zone.get(1..3)?.parse::<i64>().ok()? * 3600 + zone.get(4..6)?.parse::<i64>().ok()? * 60)
+    };
+    // Days since 1970-01-01 (proleptic Gregorian, March-based years).
+    let y = if month <= 2 { year - 1 } else { year };
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = y.div_euclid(400) * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + time - offset)
+}
+
 pub struct TeleportInventory {
     pub tsh_binary: String,
     pub proxy: Option<String>,
@@ -49,18 +95,24 @@ impl TeleportInventory {
     }
 
     /// Distinguish an unavailable client from a logged-out session.
-    pub fn session_logins(&self) -> std::io::Result<Option<Vec<String>>> {
+    pub fn session(&self) -> std::io::Result<Option<Session>> {
         let output = Command::new(&self.tsh_binary)
             .args(self.tsh_args("status"))
             .arg("--format=json")
             .output()?;
         Ok(output.status.success().then(|| {
-            parse_tsh_logins(&String::from_utf8_lossy(&output.stdout))
+            let json = String::from_utf8_lossy(&output.stdout);
+            Session {
+                logins: parse_tsh_logins(&json),
+                expires: serde_json::from_str::<serde_json::Value>(json.trim())
+                    .ok()
+                    .and_then(|v| v["active"]["valid_until"].as_str().and_then(parse_rfc3339)),
+            }
         }))
     }
 
     pub fn is_logged_in(&self) -> bool {
-        matches!(self.session_logins(), Ok(Some(_)))
+        matches!(self.session(), Ok(Some(_)))
     }
 }
 
@@ -149,4 +201,24 @@ fn parse_tsh_ls(json: &str) -> Result<Vec<Host>> {
     }
 
     Ok(hosts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_session_expiry_with_and_without_offset() {
+        assert_eq!(parse_rfc3339("1970-01-02T00:00:00Z"), Some(86_400));
+        assert_eq!(parse_rfc3339("2026-01-01T12:30:00+01:00"), Some(1_767_267_000));
+        assert_eq!(parse_rfc3339("2026-01-01T09:00:00.123456-02:30"), Some(1_767_267_000));
+        assert_eq!(parse_rfc3339("soon"), None);
+    }
+
+    #[test]
+    fn formats_remaining_time() {
+        assert_eq!(remaining(3 * 3600 + 24 * 60 + 5, 0), "expires in 3h 24m");
+        assert_eq!(remaining(600, 0), "expires in 10m");
+        assert_eq!(remaining(5, 10), "expired");
+    }
 }

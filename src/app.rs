@@ -17,7 +17,7 @@ use crate::inventory::{
     ansible::AnsibleInventory,
     shell_alias::ShellAliasInventory,
     ssh_config::SshConfigInventory,
-    teleport::{find_tsh_binary, TeleportInventory},
+    teleport::{self, find_tsh_binary, TeleportInventory},
     yaml_config::YamlInventory,
     Host, InventorySource,
 };
@@ -109,6 +109,7 @@ struct Batch {
     activity: Option<Activity>,
     hosts: Vec<Host>,
     logins: Vec<String>,
+    expires: Option<i64>,
     status: Option<String>,
     remote_only: bool,
     finished: bool,
@@ -130,6 +131,7 @@ pub struct App {
     pub edit_teleport_user: Option<EditTeleportUserState>,
     pub login_pick: Option<LoginPickState>,
     pub teleport_logins: Vec<String>,
+    pub teleport_expires: Option<i64>,
     pub status: Option<String>,
     pub should_quit: bool,
     search_engine: SearchEngine,
@@ -157,6 +159,7 @@ impl App {
             edit_teleport_user: None,
             login_pick: None,
             teleport_logins: Vec::new(),
+            teleport_expires: None,
             status: None,
             should_quit: false,
             search_engine: SearchEngine::new(),
@@ -215,6 +218,7 @@ impl App {
         }
         self.hosts.extend(batch.hosts);
         self.teleport_logins = batch.logins;
+        self.teleport_expires = batch.expires;
         if batch.finished { self.pending = None; }
         self.status = batch.status.or_else(|| self.loading().then(|| "Loading Teleport…".into()));
         self.refilter_focused(focus);
@@ -254,6 +258,13 @@ impl App {
             self.status = Some(format!("History not saved: {e}"));
         }
         self.refilter_focused(Some(key));
+    }
+
+    fn record_login(&mut self, host: &Host, login: &str) {
+        if !self.config.settings.history || login.is_empty() { return; }
+        if let Err(e) = self.activity.record_login(Target::new(host, &self.config), login) {
+            self.status = Some(format!("Login not saved: {e}"));
+        }
     }
 
     pub(crate) fn poll_inventory(&mut self) -> bool {
@@ -329,11 +340,20 @@ impl Batch {
             tsh_binary: tp.tsh_binary.clone().or_else(find_tsh_binary).unwrap_or_else(|| "tsh".into()),
             proxy: tp.proxy.clone(),
         };
-        match inv.session_logins() {
+        match inv.session() {
             Err(_) => self.status = Some("Teleport: tsh unavailable. Check tsh_binary in setup.".into()),
             Ok(None) => self.status = Some("Teleport: sign in with l in list mode".into()),
-            Ok(Some(logins)) => {
-                self.logins = logins;
+            Ok(Some(session)) => {
+                self.logins = session.logins;
+                self.expires = session.expires;
+                if let Some(expires) = session.expires {
+                    if expires - teleport::now() < 15 * 60 {
+                        self.status = Some(format!(
+                            "Teleport session {}: press l in list mode",
+                            teleport::remaining(expires, teleport::now())
+                        ));
+                    }
+                }
                 match inv.load() {
                     Ok(mut hosts) => {
                         apply_config(&mut hosts, config);
@@ -359,7 +379,10 @@ impl App {
                 });
             }
         } else {
-            self.filtered = self.search_engine.search(&self.query, &self.hosts);
+            self.filtered = self.search_engine.search(&self.query, &self.hosts, |h| {
+                let label = h.ip.as_deref().and_then(|ip| self.config.label_for_ip(ip));
+                label.map(|l| l.label.clone())
+            });
         }
 
         // Apply source filter
@@ -747,11 +770,13 @@ impl App {
                 && self.teleport_logins.len() > 1;
 
             if needs_picker {
+                let last = self.activity.login(&Target::new(&host, &self.config));
+                let cursor = last.and_then(|l| self.teleport_logins.iter().position(|v| v == l)).unwrap_or(0);
                 self.login_pick = Some(LoginPickState {
                     return_mode: self.mode.clone(),
                     copy_only,
                     logins: self.teleport_logins.clone(),
-                    cursor: 0,
+                    cursor,
                     host,
                 });
                 self.mode = Mode::TeleportLoginPick;
@@ -801,7 +826,10 @@ impl App {
         }
 
         let exit_status = self.tsh_connect_as(&host, &login);
-        if exit_status.as_ref().is_ok_and(|s| s.success()) { self.record_success(&host); }
+        if exit_status.as_ref().is_ok_and(|s| s.success()) {
+            self.record_login(&host, &login);
+            self.record_success(&host);
+        }
 
         let quick_exit = exit_status.as_ref().map(|s| !s.success()).unwrap_or(true);
 
@@ -1065,14 +1093,16 @@ impl App {
 
         // Reload Teleport inventory
         let inv = TeleportInventory { tsh_binary: binary, proxy: tp.proxy.clone() };
-        if let Some(logins) = authenticated.then(|| inv.session_logins().ok().flatten()).flatten() {
+        if let Some(session) = authenticated.then(|| inv.session().ok().flatten()).flatten() {
             // Selection keys are inventory indices, invalid after replacing hosts.
             self.multi_selected.clear();
-            self.teleport_logins = logins;
+            self.teleport_logins = session.logins;
+            self.teleport_expires = session.expires;
             self.hosts.retain(|h| h.source != "teleport");
             match inv.load() {
-                Ok(hosts) => {
-                    self.hosts.extend(hosts);
+                Ok(mut hosts) => {
+                    apply_config(&mut hosts, &self.config);
+                    self.hosts.extend(clean_hosts(hosts));
                     self.status = Some(format!(
                         "Teleport: loaded {} host(s)",
                         self.hosts.iter().filter(|h| h.source == "teleport").count()

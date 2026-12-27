@@ -42,6 +42,7 @@ pub struct Activity {
     dir: Option<PathBuf>,
     favorites: HashSet<Target>,
     recent: Vec<Target>,
+    logins: Vec<(Target, String)>,
 }
 
 impl Activity {
@@ -53,12 +54,34 @@ impl Activity {
             } else {
                 Vec::new()
             },
+            logins: if history {
+                read(&dir.join("logins.json"))?
+            } else {
+                Vec::new()
+            },
             dir: Some(dir),
         })
     }
 
     pub fn is_empty(&self) -> bool {
         self.favorites.is_empty() && self.recent.is_empty()
+    }
+
+    pub fn login(&self, key: &Target) -> Option<&str> {
+        self.logins.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    pub fn record_login(&mut self, key: Target, login: &str) -> io::Result<()> {
+        if let Some(dir) = &self.dir {
+            self.logins = read(&dir.join("logins.json"))?;
+        }
+        self.logins.retain(|(k, _)| k != &key);
+        self.logins.insert(0, (key, login.to_string()));
+        self.logins.truncate(LIMIT);
+        if let Some(dir) = &self.dir {
+            save(dir, "logins.json", &self.logins)?;
+        }
+        Ok(())
     }
 
     pub fn favorite(&self, key: &Target) -> bool {

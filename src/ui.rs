@@ -384,6 +384,12 @@ fn render_host_details(f: &mut Frame, app: &App, area: Rect) {
             lines.push(label_line("SSH logins", t));
             lines.push(value_line(&app.teleport_logins.join(", "), t.fg, false));
         }
+        if let Some(expires) = app.teleport_expires {
+            let now = crate::inventory::teleport::now();
+            let color = if expires - now < 15 * 60 { t.warning } else { t.fg };
+            lines.push(label_line("Session", t));
+            lines.push(value_line(&crate::inventory::teleport::remaining(expires, now), color, false));
+        }
         let login = match app.teleport_logins.as_slice() {
             [] => host.user.as_deref().unwrap_or(""),
             [only] => only.as_str(),

@@ -117,6 +117,7 @@ fn late_teleport_results_preserve_search_and_local_focus() {
     a.multi_selected.insert(0);
     a.apply_batch(Batch {
         activity: None,
+        expires: None,
         hosts: vec![Host {
             source: "teleport".into(),
             ..host("web")
@@ -181,4 +182,15 @@ fn teleport_hosts_keep_default_user_and_overrides() {
     assert_eq!(get("web").user.as_deref(), Some("deploy"));
     assert_eq!(get("prod-api").user.as_deref(), Some("ops"));
     assert_eq!(get("prod-api").jump_host, None);
+}
+
+#[test]
+fn login_picker_starts_on_the_last_successful_login() {
+    let mut a = app();
+    a.hosts = vec![Host { source: "teleport".into(), ..host("web") }];
+    a.teleport_logins = vec!["ops".into(), "root".into()];
+    a.update_filter();
+    a.record_login(&a.hosts[0].clone(), "root");
+    key(&mut a, KeyCode::Char('y'), KeyModifiers::CONTROL);
+    assert_eq!(a.login_pick.as_ref().unwrap().cursor, 1);
 }

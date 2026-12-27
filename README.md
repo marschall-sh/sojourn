@@ -64,6 +64,17 @@ sojourn config-check            # Check configured sources and host counts
 sojourn -c ./team.toml          # Load a different configuration
 ```
 
+## Search syntax
+
+Separate terms with spaces. Every term must match, in any order.
+
+| Term | Matches |
+| --- | --- |
+| `web prod` | Fuzzy match on name, IP, alias, label, group or tag |
+| `group:db` · `user:deploy` · `location:london` | Only that field |
+| `source:ssh` · `source:teleport` | By connection type; `source:` also matches inventory file names |
+| `!staging` | Excludes hosts containing the text |
+
 ## Keyboard shortcuts
 
 Sojourn opens in **search**. Press `Tab` to use **list** shortcuts without moving the cursor. Press `Tab` again to continue typing.
@@ -119,7 +130,7 @@ See the [annotated configuration](config.example.toml) for more examples or the 
 
 ### Local data
 
-Sojourn stores favorites in `~/.config/sojourn/favorites.json` and the last 50 distinct successful destinations in `recent.json` in the same directory. These files can include hostnames, addresses, users, ports, inventory sources, and proxies. Set `history = false` under `[settings]` to stop reading and recording recents. Remove `recent.json` to erase earlier history. Favorites work independently.
+Sojourn stores favorites in `~/.config/sojourn/favorites.json` and the last 50 distinct successful destinations in `recent.json` in the same directory. `logins.json` remembers the last Teleport SSH login per host. These files can include hostnames, addresses, users, ports, inventory sources, and proxies. Set `history = false` under `[settings]` to stop reading and recording recents. Remove `recent.json` and `logins.json` to erase earlier history. Favorites work independently.
 
 ### Uninstall
 
