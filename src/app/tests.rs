@@ -194,3 +194,81 @@ fn login_picker_starts_on_the_last_successful_login() {
     key(&mut a, KeyCode::Char('y'), KeyModifiers::CONTROL);
     assert_eq!(a.login_pick.as_ref().unwrap().cursor, 1);
 }
+
+fn mark(a: &mut App, names: &[&str]) {
+    for name in names {
+        let i = a.hosts.iter().position(|h| h.hostname == *name).unwrap();
+        a.multi_selected.insert(i);
+    }
+}
+
+#[test]
+fn marked_hosts_open_only_after_confirmation_listing_hidden_targets() {
+    let mut a = app();
+    a.tmux = true;
+    a.hosts = vec![host("alpha"), host("beta"), host("gamma")];
+    a.update_filter();
+    mark(&mut a, &["gamma", "alpha"]);
+    a.query = "alpha".into();
+    a.update_filter(); // gamma is now hidden but still marked
+    key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(a.mode, Mode::ConfirmLaunch);
+    let names: Vec<_> = a.launch.as_ref().unwrap().targets.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["alpha", "gamma"]);
+    key(&mut a, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(a.mode, Mode::Search);
+    assert!(a.launch.is_none());
+    assert_eq!(a.multi_selected.len(), 2);
+}
+
+#[test]
+fn marked_hosts_outside_tmux_open_nothing() {
+    let mut a = app();
+    a.tmux = false;
+    a.hosts = vec![host("alpha"), host("beta")];
+    a.update_filter();
+    mark(&mut a, &["alpha", "beta"]);
+    key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(a.mode, Mode::Search);
+    assert!(a.launch.is_none());
+    assert!(a.status.as_deref().unwrap().contains("tmux"));
+}
+
+#[test]
+fn batch_uses_remembered_teleport_login_or_refuses_to_guess() {
+    let mut a = app();
+    a.tmux = true;
+    let tp = |name: &str| Host { source: "teleport".into(), ..host(name) };
+    a.hosts = vec![tp("web"), tp("db")];
+    a.teleport_logins = vec!["ops".into(), "root".into()];
+    a.update_filter();
+    mark(&mut a, &["web", "db"]);
+    a.record_login(&tp("web"), "root");
+    key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+    assert_ne!(a.mode, Mode::ConfirmLaunch);
+    assert!(a.status.as_deref().unwrap().contains("db"));
+    a.record_login(&tp("db"), "ops");
+    key(&mut a, KeyCode::Enter, KeyModifiers::NONE);
+    let cmds: Vec<_> = a.launch.as_ref().unwrap().targets.iter().map(|t| t.command.clone()).collect();
+    assert!(cmds.iter().any(|c| c.ends_with("ops@db")), "{cmds:?}");
+    assert!(cmds.iter().any(|c| c.ends_with("root@web")), "{cmds:?}");
+}
+
+#[test]
+fn tmux_receives_one_quoted_command_per_window() {
+    let l = Launch { name: "db prod".into(), command: "ssh 'a b'".into() };
+    assert_eq!(tmux_args(&l), ["new-window", "-d", "-n", "db prod", "ssh 'a b'"]);
+}
+
+#[test]
+fn hosts_that_would_become_ssh_options_are_dropped() {
+    let evil = [
+        host("-oProxyCommand=touch /tmp/pwned"),
+        Host { ip: Some("-oProxyCommand=x".into()), ..host("ok-name") },
+        Host { user: Some("-x".into()), ..host("ok-name2") },
+    ];
+    let mut kept = clean_hosts(evil.to_vec());
+    kept.extend(clean_hosts(vec![Host { ip: Some("10.0.0.1".into()), ..host("fine") }]));
+    let names: Vec<_> = kept.iter().map(|h| h.hostname.as_str()).collect();
+    assert_eq!(names, ["fine"]);
+}

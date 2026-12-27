@@ -54,6 +54,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
     if app.mode == Mode::EditHost {
         render_edit_overlay(f, size, app);
     }
+    if let (Mode::ConfirmLaunch, Some(state)) = (&app.mode, app.launch.as_ref()) {
+        render_launch_confirm(f, size, state, app.theme);
+    }
     if app.mode == Mode::TeleportLoginPick {
         if let Some(pick) = app.login_pick.as_ref() {
             render_login_picker(f, size, pick, app.theme);
@@ -654,6 +657,7 @@ fn render_status_bar(f: &mut Frame, app: &App, area: Rect) {
         Mode::EditTeleportUser   => " Enter save  ·  Ctrl+U clear  ·  Esc cancel ",
         Mode::TeleportLoginPick if app.login_pick.as_ref().is_some_and(|p| p.copy_only) => " Enter copy  ·  Esc cancel ",
         Mode::TeleportLoginPick  => " ↑↓/jk move  ·  Enter connect  ·  Esc cancel ",
+        Mode::ConfirmLaunch      => " Enter open  ·  Esc cancel ",
     };
 
     let left = Span::styled(left_text, left_style);
@@ -706,7 +710,7 @@ fn render_help_overlay(f: &mut Frame, area: Rect, t: &Theme, teleport: bool) {
         help_row("Enter", "SSH connect to selected host", t),
         help_row("e", "Edit host — set user, label, jump host", t),
         help_row("d", "Show host details", t),
-        help_row("Space", "Toggle multi-select on host", t),
+        help_row("Space", "Mark host · Enter opens marked in tmux", t),
         help_row("Ctrl+A/D", "Select visible / clear (list mode)", t),
     ];
 
@@ -943,4 +947,39 @@ fn render_teleport_user_overlay(f: &mut Frame, area: Rect, state: &EditTeleportU
     ];
 
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+// ── Confirm opening marked hosts ─────────────────────────────────────────────
+fn render_launch_confirm(f: &mut Frame, area: Rect, state: &crate::app::LaunchState, t: &Theme) {
+    let w = 76u16.min(area.width);
+    let room = area.height.saturating_sub(5) as usize;
+    let shown = state.targets.len().min(room.max(1));
+    let h = (shown as u16 + 5).min(area.height);
+    let popup = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    f.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(Span::styled(
+            format!(" Open {} in new tmux windows? ", state.targets.len()),
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(t.border_active));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+    let mut lines: Vec<Line> = state.targets.iter().take(shown).map(|l| Line::from(vec![
+        Span::styled(format!(" {:<20} ", truncate_str(&l.name, 20)), Style::default().fg(t.fg).add_modifier(Modifier::BOLD)),
+        Span::styled(l.command.clone(), Style::default().fg(t.fg_dim)),
+    ])).collect();
+    if shown < state.targets.len() {
+        lines.push(Line::styled(format!(" … and {} more", state.targets.len() - shown), Style::default().fg(t.fg_dim)));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(vec![
+        Span::styled(" Enter", Style::default().fg(t.key_hint)),
+        Span::raw(" open   "),
+        Span::styled("Esc", Style::default().fg(t.key_hint)),
+        Span::raw(" cancel"),
+    ]));
+    f.render_widget(Paragraph::new(lines), inner);
 }

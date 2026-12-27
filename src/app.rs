@@ -26,6 +26,8 @@ use crate::ui;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod proptests;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditField {
@@ -73,6 +75,23 @@ pub enum Mode {
     EditHost,
     EditTeleportUser,
     TeleportLoginPick,
+    ConfirmLaunch,
+}
+
+/// One marked host to open in its own tmux window.
+pub struct Launch {
+    pub name: String,
+    /// Shell-quoted; tmux runs it through the shell.
+    pub command: String,
+}
+
+pub struct LaunchState {
+    pub from: Mode,
+    pub targets: Vec<Launch>,
+}
+
+pub fn tmux_args(l: &Launch) -> Vec<String> {
+    ["new-window", "-d", "-n", &l.name, &l.command].map(String::from).to_vec()
 }
 
 pub struct EditTeleportUserState {
@@ -137,6 +156,8 @@ pub struct App {
     search_engine: SearchEngine,
     pending: Option<Receiver<Batch>>,
     focus_changed: bool,
+    pub tmux: bool,
+    pub launch: Option<LaunchState>,
     activity: Activity,
 }
 
@@ -165,6 +186,8 @@ impl App {
             search_engine: SearchEngine::new(),
             pending: None,
             focus_changed: false,
+            tmux: std::env::var_os("TMUX").is_some(),
+            launch: None,
             activity: Activity::default(),
         };
         if !app.config.inventory.is_empty() || app.teleport_enabled() {
@@ -500,6 +523,13 @@ impl App {
             self.focus_changed = false;
         }
         match self.mode {
+            Mode::ConfirmLaunch => match key.code {
+                Enter | Char('y') => self.open_launch(),
+                Esc | Char('n') | Char('q') => {
+                    if let Some(state) = self.launch.take() { self.mode = state.from; }
+                }
+                _ => {}
+            },
             Mode::Details => match key.code {
                 Esc | Char('d') | Char('q') => self.mode = Mode::Navigate,
                 _ => {}
@@ -746,6 +776,57 @@ impl App {
         Ok(())
     }
 
+    /// Every marked host, including ones the current search hides. Never guesses
+    /// a Teleport login: it must be the only one, or remembered for that host.
+    fn plan_launch(&self) -> std::result::Result<Vec<Launch>, String> {
+        if !self.tmux {
+            return Err("Opening marked hosts needs tmux. Run sojourn inside tmux, or Ctrl+D to clear marks.".into());
+        }
+        let mut hosts: Vec<&Host> = self.multi_selected.iter().map(|&i| &self.hosts[i]).collect();
+        hosts.sort_by(|a, b| a.hostname.cmp(&b.hostname).then_with(|| a.source.cmp(&b.source)));
+        let mut targets = Vec::new();
+        let mut missing = Vec::new();
+        for h in hosts {
+            let command = if h.source == "teleport" {
+                let remembered = self.activity.login(&Target::new(h, &self.config))
+                    .filter(|l| self.teleport_logins.iter().any(|v| v == l));
+                let login = match (remembered, self.teleport_logins.as_slice()) {
+                    (Some(l), _) => l.to_string(),
+                    (None, []) => h.user.clone().unwrap_or_default(),
+                    (None, [only]) => only.clone(),
+                    (None, _) => { missing.push(h.hostname.clone()); continue; }
+                };
+                let binary = self.config.teleport.as_ref().and_then(|t| t.tsh_binary.clone())
+                    .or_else(find_tsh_binary).unwrap_or_else(|| "tsh".into());
+                crate::clipboard::command(&binary, &self.tsh_args(h, &login))
+            } else {
+                crate::clipboard::command("ssh", &self.ssh_args(h))
+            };
+            targets.push(Launch { name: h.hostname.clone(), command });
+        }
+        if !missing.is_empty() {
+            return Err(format!("Connect to {} once to choose its SSH login", missing.join(", ")));
+        }
+        Ok(targets)
+    }
+
+    fn open_launch(&mut self) {
+        let Some(state) = self.launch.take() else { return; };
+        self.mode = state.from;
+        let failed: Vec<&str> = state.targets.iter().filter(|l| {
+            !Command::new("tmux").args(tmux_args(l))
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+                .status().is_ok_and(|s| s.success())
+        }).map(|l| l.name.as_str()).collect();
+        let opened = state.targets.len() - failed.len();
+        self.status = Some(if failed.is_empty() {
+            format!("Opened {opened} tmux window(s)")
+        } else {
+            format!("Opened {opened}; failed: {}", failed.join(", "))
+        });
+        if failed.is_empty() { self.multi_selected.clear(); }
+    }
+
     fn copy_connection(&mut self, host: &Host, login: &str) {
         let command = if host.source == "teleport" {
             let binary = self.config.teleport.as_ref().and_then(|tp| tp.tsh_binary.as_deref()).unwrap_or("tsh");
@@ -760,6 +841,16 @@ impl App {
     }
 
     fn host_action<B: Backend<Error: Send + Sync + 'static>>(&mut self, terminal: &mut Terminal<B>, copy_only: bool) -> Result<()> {
+        if !copy_only && !self.multi_selected.is_empty() {
+            match self.plan_launch() {
+                Ok(targets) => {
+                    self.launch = Some(LaunchState { from: self.mode.clone(), targets });
+                    self.mode = Mode::ConfirmLaunch;
+                }
+                Err(msg) => self.status = Some(msg),
+            }
+            return Ok(());
+        }
         if let Some(host) = self.selected_host().cloned() {
             if !copy_only && std::mem::take(&mut self.focus_changed) {
                 self.status = Some(format!("Target changed to {}. Enter again to connect.", host.hostname));
@@ -1198,6 +1289,8 @@ fn clean_hosts(hosts: Vec<crate::inventory::Host>) -> Vec<crate::inventory::Host
     let mut out = Vec::with_capacity(hosts.len());
 
     for host in hosts {
+        // ssh would read these as options (e.g. -oProxyCommand=...), not a destination.
+        if host.hostname.starts_with('-') || host.connect_target().starts_with('-') { continue; }
         // Drop loopback / wildcard / obviously useless entries
         let hostname_lc = host.hostname.to_lowercase();
         if NOISE.contains(&hostname_lc.as_str()) { continue; }

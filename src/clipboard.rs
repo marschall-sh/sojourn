@@ -79,4 +79,19 @@ mod tests {
         assert!(copy("ssh host\nother").is_err());
         assert!(!send("/nonexistent/clipboard", &[], "x"));
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn quoted_commands_survive_a_real_shell(args in proptest::collection::vec("[^\u{0}]{0,12}", 1..5)) {
+            let mut all = vec!["%s\\0".to_string()];
+            all.extend(args.clone());
+            let out = std::process::Command::new("sh").arg("-c").arg(command("printf", &all)).output().unwrap();
+            prop_assert!(out.status.success());
+            let got: Vec<String> = String::from_utf8(out.stdout).unwrap().split_terminator('\0').map(String::from).collect();
+            prop_assert_eq!(got, args);
+        }
+    }
 }

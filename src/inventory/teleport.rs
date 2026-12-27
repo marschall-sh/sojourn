@@ -148,6 +148,7 @@ fn parse_tsh_logins(json: &str) -> Vec<String> {
     match logins {
         Some(arr) => arr.iter()
             .filter_map(|l| l.as_str())
+            .filter(|s| !s.starts_with('-'))
             .map(|s| s.to_string())
             .collect(),
         None => Vec::new(),
@@ -220,5 +221,21 @@ mod tests {
         assert_eq!(remaining(3 * 3600 + 24 * 60 + 5, 0), "expires in 3h 24m");
         assert_eq!(remaining(600, 0), "expires in 10m");
         assert_eq!(remaining(5, 10), "expired");
+    }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn any_status_text_is_safe(s in "\\PC{0,40}") {
+            let _ = parse_rfc3339(&s);
+            prop_assert!(parse_tsh_logins(&s).iter().all(|l| !l.starts_with('-')));
+        }
+    }
+
+    #[test]
+    fn option_like_logins_are_ignored() {
+        let json = r#"{"active":{"traits":{"logins":["ops","-oProxyCommand=x"]}}}"#;
+        assert_eq!(parse_tsh_logins(json), ["ops"]);
     }
 }

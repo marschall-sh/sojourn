@@ -126,4 +126,17 @@ mod tests {
         assert_eq!(names("group:").len(), 3);
         assert_eq!(names("!").len(), 3);
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn any_query_is_safe(query in "\\PC{0,24}", name in "\\PC{0,16}") {
+            let hosts = [Host { hostname: name.clone(), ..Host::default() }];
+            let engine = SearchEngine::new();
+            let _ = engine.search(&query, &hosts, |_| Some("Home".into()));
+            let chars = name.chars().count();
+            prop_assert!(engine.highlight_indices(&name, &query).iter().all(|&i| i < chars));
+        }
+    }
 }

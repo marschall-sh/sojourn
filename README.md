@@ -20,6 +20,7 @@ Sojourn brings your SSH config, Ansible inventories, shell aliases, YAML files, 
 - **Check the destination before connecting.** See the address, user, port, identity file, and jump host. Give IP ranges familiar names like `London` or `Office VPN`. Copy the connection command when you need it in another shell.
 - **Keep frequent hosts close.** Pin favorites with `Ctrl+F`. With an empty search, pinned hosts come first, followed by recent successful connections. Start typing and fuzzy match quality takes priority.
 - **Use Teleport alongside SSH.** Filter by source, sign in, and choose from the SSH logins on your certificate. If you only use SSH, leave Teleport disabled. No `tsh` installation is required.
+- **Open several hosts at once.** Inside tmux, mark hosts with `Space` and press `Enter` to open each in its own window after a confirmation.
 - **Work in a split pane or full screen.** Wide terminals show the list and details side by side. Below 90 columns, the list takes the full width and `d` opens details. Choose from [nine light and dark themes](assets/themes-preview.png).
 
 ## Install
@@ -93,7 +94,7 @@ Sojourn opens in **search**. Press `Tab` to use **list** shortcuts without movin
 | --- | --- |
 | `/` · `j` `k` | Focus search · move down or up |
 | `d` · `e` | View details · edit the host or Teleport identity |
-| `Space` | Mark or unmark a host. `Enter` still connects only to the focused host. |
+| `Space` | Mark or unmark a host. With marks, `Enter` lists every marked host (including ones the search hides) and, after confirmation, opens each in a new tmux window. |
 | `Ctrl+A` · `Ctrl+D` | Mark all visible hosts · clear marks |
 | `f` · `l` | Cycle sources · sign in to Teleport (when enabled) |
 | `?` · `q` | Show help · quit |
